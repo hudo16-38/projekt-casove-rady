@@ -4,16 +4,182 @@ author: "Roman Hudec"
 output: html_notebook
 ---
 
-This is an [R Markdown](http://rmarkdown.rstudio.com) Notebook. When you execute code within the notebook, the results appear beneath the code. 
+# (A) Popis dát a ich príprava na modelovanie
 
-Try executing this chunk by clicking the *Run* button within the chunk or by placing your cursor inside it and pressing *Ctrl+Shift+Enter*. 
+Modelovať budem ročný rad zahraničného obchodu Islandu za roky 1900 až 2021 z databázy historických obchodných dát malých ostrovných ekonomík. Hodnoty tohoto radu sú uvedené v USD.
 
 ```{r}
-plot(cars)
+load("NLucic_SIHTD_Continuous_Foreign_Trade_series_1900-2021-14032024.Rdata")
+
+library(astsa)
+
+data <- ts(x$Iceland, start = x$Years[1])
+
+any(is.na(data)) # FALSE, teda nie sú chýbajúce dáta
+
 ```
 
-Add a new chunk by clicking the *Insert Chunk* button on the toolbar or by pressing *Ctrl+Alt+I*.
 
-When you save the notebook, an HTML file containing the code and output will be saved alongside it (click the *Preview* button or press *Ctrl+Shift+K* to preview the HTML file).
+```{r}
+plot(data, type="l")
 
-The preview shows you a rendered HTML copy of the contents of the editor. Consequently, unlike *Knit*, *Preview* does not run any R code chunks. Instead, the output of the chunk when it was last run in the editor is displayed.
+plot(log(data), type="l")
+
+plot(diff(log(data)), type="l")
+```
+```{r}
+y = diff(log(data))
+```
+
+# (B) Testovanie bieleho šumu
+
+* autokorelácia $\rho(k)$ meria koreláciu medzi hodnotami v čase s odstupom k, teda $Cor(x_t, x_{t-k})$.
+* na grafe pre autokorelácie môžeme vidieť, že takmer všetky sú v rámci intervalu spoľahlivosti okrem jednej, a to $\rho(2)$.
+* v prípade Ljungovho-Boxovho testu sa testuje nulovosť autokorelácií s lagmi od 1 po m: $\rho(1) = \rho(2) = \dots = \rho(m) = 0$.
+* keďže pri teste pre lag 6 nám vyšla p-hodnota menšia ako 0.05, tak nulovú hypotézu, že sa jedná o biely šum, zamietame.
+
+```{r}
+lagy <- 1:20
+
+test <- function(m) {
+  t <- Box.test(y, lag = m, type = "Ljung-Box")   # fitdf = 0, y nie sú rezíduá modelu
+  c(lag = m, statistika = unname(t$statistic), df = unname(t$parameter), p = t$p.value)
+}
+
+vysledky <- t(sapply(lagy, test))
+
+plot(lagy, vysledky[, "p"], ylim = c(0, 1), xlab = "lag", ylab = "p-hodnota")
+abline(h = 0.05, lty = 2, col = "blue")
+```
+```{r}
+vysledky
+```
+```{r}
+acf(y)
+```
+
+# (C) Autoregresné modely
+
+```{r}
+ar1 = sarima(y, 1, 0, 0, details=TRUE)
+ar2 = sarima(y, 2, 0, 0, details=TRUE)
+ar3 = sarima(y, 3, 0, 0, details=TRUE)
+ar4 = sarima(y, 4, 0, 0, details=TRUE)
+ar5 = sarima(y, 5, 0, 0, details=TRUE)
+```
+
+Nevyhovujúcimi modelmi sú dva AR(1) a AR(4), zyvšné tri vyhovujú LB testu. 
+
+```{r}
+test.rezidua <- function(m) {
+  t <- Box.test(y, lag = m, type = "Ljung-Box", fitdf = 3)   
+  c(lag = m, statistika = unname(t$statistic), df = unname(t$parameter), p = t$p.value)
+}
+
+lagy <- 4:20
+vysledky <- t(sapply(lagy, test.rezidua))
+
+plot(lagy, vysledky[, "p"], ylim = c(0, 1), xlab = "lag", ylab = "p-hodnota")
+abline(h = 0.05, lty = 2, col = "blue")
+```
+```{r}
+vysledky
+```
+```{r}
+ar3
+```
+* odhadnutý model má tvar $x_t = 0.08697617 + 0.0199 x_{t-1} - 0.2004 x_{t-2} - 0.0782 x_{t-3} + u_t$
+
+* po použití operátora posunu má polynóm, ktorým sa overuje stacionarita tvar $1 − 0.0199 \cdot L + 0.2004 \cdot L^2 + 0.0782 \cdot L^3$
+
+```{r}
+korene <- polyroot(c(1, -ar3$fit$coef[1:3]))
+print(abs(korene));
+
+theta <- seq(0, 2 * pi, length.out = 200)
+lim   <- max(1.2, max(Mod(korene)) * 1.1)     # aby sa zmestili všetky korene
+
+plot(cos(theta), sin(theta), type = "l", asp = 1,
+     xlim = c(-lim, lim), ylim = c(-lim, lim),
+     xlab = "Re", ylab = "Im",
+     main = "Korene polynómu AR(3) modelu")
+
+abline(h = 0, v = 0, col = "grey", lty = 2)
+
+points(Re(korene), Im(korene), pch = 19, col = "red")
+
+legend("topright", legend = c("jednotková kružnica", "korene"),
+       lty = c(1, NA), pch = c(NA, 19), col = c("black", "red"), bty = "n")
+```
+Keďže korene polynómu sú mimo jednotkovej kružnice, tak je tento proces stacionárny.
+
+# (D) Funkcia auto.arima
+
+```{r}
+am <- auto.arima(y,
+           d=0,
+           approximation = FALSE,
+           stepwise = FALSE,
+           ic = "bic")
+am$coef
+```
+Odhadnutý model je ARIMA(0, 0, 0) s interceptom.
+
+```{r}
+ar <- sarima(y, 0, 0, 0)
+ar$fit$coef
+```
+Rovnica popisujúca model je $x_t = 0.0691 + u_t$.
+
+Reziduá nespĺňajú nulovú autovarianciu pri lagu 6.
+
+
+# (E) ARIMA modely
+
+```{r}
+modely <- subset(expand.grid(p = 0:5, q = 0:5), p + q <= 5)
+
+vysl <- do.call(rbind, lapply(seq_len(nrow(modely)), function(i) {
+  p <- modely$p[i]; q <- modely$q[i]
+  m <- sarima(y, p, 0, q, details = FALSE)
+  pv <- sapply((p + q + 1):20, function(l)
+    Box.test(m$fit$residuals, lag = l, type = "Ljung-Box", fitdf = p + q)$p.value)
+  bic <- if (!is.null(m$ICs)) m$ICs[["BIC"]] else m$BIC
+  data.frame(p = p, q = q, BIC = bic, min_p = min(pv), dobry = all(pv > 0.05))
+}))
+```
+
+```{r}
+dobre <- vysl[vysl$dobry, ]
+dobre[order(dobre$BIC), ]
+```
+```{r}
+ar <-  sarima(y, p=1, 0, q=2, details = TRUE)
+ar$fit$coef
+```
+
+Pôvodný odhadnutý model nebol, takže teraz vychádza iný odhadnutý model, a to ARIMA(1, 0, 2), teda ARMA(1, 2).
+
+Tento model má tvar $x_t = 0,0178 - 0,7522x_{t-1} + u_t - 0,8031u_{t-1} - 0,1969u_{t-2}$.
+
+# (F) Unit root test
+
+```{r}
+adf = ur.df(y, type = "drift", selectlags = "BIC")
+summary(adf)
+```
+Test testuje prítomnosť jednotkového koreňa a nie je stacionárny. Keďže výsledná štatistika je menšia ako všetky kritické hodnoty, nulovú hypotézu zamietame, a teda je rad stcionárny.
+
+Parametre testu:
+* type = "drift" znamená, že regresia obsahuje konštantu
+* selectlags = "BIC" vyberá najvhodnejší počet lagov podľa Bayseovho informačného kritéria
+
+# (G) Predikcie
+
+```{r}
+ar = sarima(y, 1, 0, 2, details = FALSE)
+
+pred <- sarima.for(y, n.ahead = 10, 1, 0, 2)
+```
+
+Na rozdiel od predošlých rokov sa predikcie ustalujú na hodnotu asi 0.1 miesto toho, aby skákali okolo nuly. 
